@@ -250,7 +250,7 @@ class GeminiParser:
     def _s(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=90), headers={"x-goog-api-key": self._key}
+                timeout=aiohttp.ClientTimeout(total=45), headers={"x-goog-api-key": self._key}
             )
         return self._session
 
@@ -315,7 +315,7 @@ class GeminiParser:
                     data = await self._request("POST", f"models/{model}:generateContent", body)
                     return normalize(parse_json(response_text(data)), today, self._currency)
                 except GeminiError as e:
-                    log.warning("Gemini %s: %s", model, e)
+                    log.warning("Gemini %s: %r", model, e)
                     last_error = e
                     if e.status in (400, 401, 403) and "API key" in e.message:
                         raise ParseError("ключ Gemini не принят") from e
@@ -323,7 +323,7 @@ class GeminiParser:
                         continue  # модель не приняла схему — пробуем без неё
                     break  # 404/429/5xx — следующая модель
                 except (ValueError, aiohttp.ClientError, asyncio.TimeoutError) as e:
-                    log.warning("Gemini %s: %s", model, e)
+                    log.warning("Gemini %s: %r", model, e)
                     last_error = e
                     break
         raise ParseError(str(last_error))
