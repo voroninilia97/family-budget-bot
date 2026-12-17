@@ -98,3 +98,13 @@ def test_storage_owner_invites_batches(tmp_path):
     s.update_batch_ops(b1, [{"id": "x1", "category": "Дети"}])
     assert s.get_batch(b1).ops[0]["category"] == "Дети"
     assert s.last_batch(2) is None
+
+
+def test_pick_models():
+    from bot.parser import pick_models
+    avail = ["gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite",
+             "gemini-3.8-flash-tts", "gemini-3-pro-preview", "gemini-flash-latest", "gemini-embedding-2"]
+    assert pick_models(("gemini-flash-latest", "нет-такой"), avail) == (
+        "gemini-flash-latest", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash")
+    assert pick_models(("x",), ["gemini-3.1-flash-lite"]) == ("gemini-3.1-flash-lite",)
+    assert pick_models(("x",), []) == ("x",)
