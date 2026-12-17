@@ -140,3 +140,15 @@ def test_build_body():
     assert "responseSchema" not in b2["generationConfig"]
     assert "ТОЛЬКО JSON" in b2["systemInstruction"]["parts"][0]["text"]
     assert b2["contents"][0]["parts"] == [{"text": "Сообщение: кофе 5"}]
+
+
+def test_miniapp_categories_in_sync():
+    """Категории в мини-приложении должны совпадать с категориями бота."""
+    import json
+    import pathlib
+    import re
+    from bot.parser import EXPENSE_CATEGORIES
+    html = (pathlib.Path(__file__).parent.parent / "docs" / "index.html").read_text(encoding="utf-8")
+    exp = json.loads(re.search(r"const EXPENSE = (\[.*?\]);", html, re.S).group(1))
+    inc = json.loads(re.search(r"const INCOME = (\[.*?\]);", html, re.S).group(1))
+    assert exp == EXPENSE_CATEGORIES and inc == INCOME_CATEGORIES

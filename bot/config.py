@@ -23,6 +23,7 @@ class Config:
     currency: str
     tz: ZoneInfo
     db_path: str
+    webapp_url: str
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -38,4 +39,5 @@ class Config:
             currency=os.environ.get("CURRENCY", "USD").strip().upper() or "USD",
             tz=ZoneInfo(os.environ.get("TIMEZONE", "UTC").strip() or "UTC"),
             db_path=os.environ.get("DB_PATH", "bot.db"),
+            webapp_url=os.environ.get("WEBAPP_URL", "https://voroninilia97.github.io/family-budget-bot/").strip(),
         )

@@ -139,7 +139,8 @@ def test_bot_end_to_end(tmp_path):
         await site.start()
         base = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
 
-        m.app.cfg = SimpleNamespace(tz=ZoneInfo("Asia/Bangkok"))
+        m.app.cfg = SimpleNamespace(tz=ZoneInfo("Asia/Bangkok"), sheet_secret="s" * 32,
+                                    sheet_url=f"{base}/exec", webapp_url="https://example.github.io/app/")
         m.app.storage = Storage(str(tmp_path / "b.db"))
         m.app.tg = Telegram("tok", base=base)
         m.app.sheet = Sheet(f"{base}/exec", "s" * 32)
@@ -178,8 +179,21 @@ def test_bot_end_to_end(tmp_path):
             await m.handle_update(cq(WIFE, f"t:{batch.batch_id}:0"))
             assert f.rows[batch.ops[0]["id"]]["type"] == "Доход"
 
-            # статистика по кнопке меню
-            await m.handle_update(msg(OWNER, m.BTN_STATS))
+            # кнопка «Бюджет»: ссылка на мини-приложение с подписанным токеном + кнопка меню
+            await m.handle_update(msg(OWNER, m.BTN_APP))
+            sends = [p for meth, p in f.sent if meth == "sendMessage"]
+            url = sends[-2]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"]
+            assert url.startswith("https://example.github.io/app/#api=http%3A%2F%2F127.0.0.1")
+            token = url.split("&t=")[1]
+            uid, exp, sig = token.split(".")
+            import hashlib, hmac, time
+            assert uid == "1" and int(exp) > time.time() + 170 * 86400
+            assert sig == hmac.new(b"s" * 32, f"{uid}.{exp}".encode(), hashlib.sha256).hexdigest()
+            assert any(meth == "setChatMenuButton" for meth, _ in f.sent)
+            assert sends[-1]["reply_markup"]["keyboard"][0][0]["web_app"]["url"].startswith("https://example")
+
+            # статистика в чат
+            await m.handle_update(msg(OWNER, "/stat"))
             assert "Расходы: <b>450 THB</b>" in last_text(f) and "Доходы: <b>3 400 THB</b>" in last_text(f)
             # кнопка таблицы — ссылка
             await m.handle_update(msg(OWNER, "/table"))

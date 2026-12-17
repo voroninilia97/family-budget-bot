@@ -21,9 +21,36 @@ function doPost(e) {
   } catch (err) {
     return json_({ok: false, error: 'bad json'});
   }
-  // Защита: при первом запросе запоминаем секрет бота, дальше пускаем только с ним.
   const props = PropertiesService.getScriptProperties();
   const saved = props.getProperty('SECRET');
+
+  // Запросы из мини-приложения в Telegram: вместо секрета — личный токен, подписанный ботом.
+  if (req.token !== undefined) {
+    if (!verifyToken_(req.token, saved)) return json_({ok: false, error: 'auth'});
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const sh = setup_();
+      switch (req.action) {
+        case 'list': return json_(list_(sh, req.from, req.to));
+        case 'delete': return json_(delete_(sh, [String(req.id)]));
+        case 'update': {
+          const f = req.fields || {};
+          const fields = {};
+          if (typeof f.category === 'string' && f.category.length <= 40) fields.category = f.category;
+          if (f.type === 'Расход' || f.type === 'Доход') fields.type = f.type;
+          return json_(update_(sh, String(req.id), fields));
+        }
+        default: return json_({ok: false, error: 'unknown action'});
+      }
+    } catch (err) {
+      return json_({ok: false, error: String(err)});
+    } finally {
+      lock.releaseLock();
+    }
+  }
+
+  // Запросы бота. При первом запросе запоминаем секрет бота, дальше пускаем только с ним.
   if (!req.secret || String(req.secret).length < 16) return json_({ok: false, error: 'no secret'});
   if (!saved) props.setProperty('SECRET', String(req.secret));
   else if (saved !== String(req.secret)) return json_({ok: false, error: 'forbidden: wrong secret'});
@@ -50,6 +77,17 @@ function doPost(e) {
 // Открыть ссылку веб-приложения в браузере — увидишь, что скрипт живой.
 function doGet() {
   return json_({ok: true, message: 'Скрипт таблицы работает. Ссылку вставь в установщик бота.'});
+}
+
+/** Токен вида «uid.срок.подпись», подпись = HMAC-SHA256(секрет бота, «uid.срок»). */
+function verifyToken_(token, secret) {
+  if (!secret || typeof token !== 'string') return false;
+  const p = token.split('.');
+  if (p.length !== 3 || !/^\d+$/.test(p[0]) || !/^\d+$/.test(p[1])) return false;
+  if (Number(p[1]) * 1000 < Date.now()) return false;
+  const raw = Utilities.computeHmacSha256Signature(p[0] + '.' + p[1], secret);
+  const hex = raw.map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('');
+  return hex === p[2];
 }
 
 function info_() {

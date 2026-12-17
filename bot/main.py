@@ -5,9 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import logging
 import secrets
+import time
 from datetime import date, datetime
+from urllib.parse import quote
 
 import aiohttp
 
@@ -20,8 +24,10 @@ from .tg import Telegram, TelegramError, inline
 
 log = logging.getLogger("budget-bot")
 
-BTN_STATS = "📊 Статистика"
+BTN_APP = "📊 Бюджет"
+BTN_STATS = "📊 Статистика"  # старая кнопка, оставлена для совместимости
 BTN_TABLE = "📋 Таблица"
+TOKEN_DAYS = 180
 MAX_VOICE_SECONDS = 300
 CLOSED = "🔒 Это закрытый семейный бот. Попроси владельца прислать приглашение."
 
@@ -32,7 +38,8 @@ HELP = (
     "• <i>«Пришла зарплата 2000»</i>\n\n"
     "Я сам разберу сумму, категорию и дату и запишу в таблицу.\n\n"
     "Команды:\n"
-    "/stat — расходы и доходы за месяц\n"
+    "📊 Бюджет (кнопка внизу) — графики, категории, все записи\n"
+    "/stat — короткая сводка за месяц прямо в чат\n"
     "/table — открыть таблицу\n"
     "/undo — отменить последнюю запись\n"
     "/name Имя — как подписывать тебя в таблице\n"
@@ -40,7 +47,8 @@ HELP = (
 )
 
 COMMANDS = [
-    ("stat", "Расходы и доходы за месяц"),
+    ("app", "Открыть бюджет"),
+    ("stat", "Сводка за месяц в чат"),
     ("table", "Открыть таблицу"),
     ("undo", "Отменить последнюю запись"),
     ("name", "Как подписывать меня в таблице"),
@@ -48,12 +56,29 @@ COMMANDS = [
     ("help", "Как пользоваться"),
 ]
 
-MENU = {
-    "keyboard": [[{"text": BTN_STATS}, {"text": BTN_TABLE}]],
-    "resize_keyboard": True,
-    "is_persistent": True,
-    "input_field_placeholder": "Голосовое или текст: «кофе 5»",
-}
+def webapp_link(user_id: int) -> str:
+    """Ссылка на мини-приложение с личным токеном: подпись HMAC секретом таблицы, срок 180 дней."""
+    exp = int(time.time()) + TOKEN_DAYS * 86400
+    payload = f"{user_id}.{exp}"
+    sig = hmac.new(app.cfg.sheet_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{app.cfg.webapp_url}#api={quote(app.cfg.sheet_url, safe='')}&t={payload}.{sig}"
+
+
+def menu(user_id: int) -> dict:
+    return {
+        "keyboard": [[{"text": BTN_APP, "web_app": {"url": webapp_link(user_id)}}, {"text": BTN_TABLE}]],
+        "resize_keyboard": True,
+        "is_persistent": True,
+        "input_field_placeholder": "Голосовое или текст: «кофе 5»",
+    }
+
+
+async def set_menu_button(chat: int, user_id: int) -> None:
+    try:
+        await app.tg.call("setChatMenuButton", chat_id=chat, menu_button={
+            "type": "web_app", "text": "Бюджет", "web_app": {"url": webapp_link(user_id)}})
+    except TelegramError as e:
+        log.warning("setChatMenuButton: %s", e)
 
 
 class App:
@@ -104,7 +129,7 @@ async def on_message(msg: dict) -> None:
             return
         if not await allowed(chat, user):
             return
-        handler = {"help": cmd_help, "invite": cmd_invite, "name": cmd_name, "table": cmd_table,
+        handler = {"app": cmd_app, "help": cmd_help, "invite": cmd_invite, "name": cmd_name, "table": cmd_table,
                    "stat": cmd_stat, "undo": cmd_undo}.get(cmd)
         if handler:
             await handler(chat, user, args.strip())
@@ -112,8 +137,8 @@ async def on_message(msg: dict) -> None:
 
     if not await allowed(chat, user):
         return
-    if text == BTN_STATS:
-        await cmd_stat(chat, user, "")
+    if text in (BTN_STATS, BTN_APP):
+        await cmd_app(chat, user, "")
     elif text == BTN_TABLE:
         await cmd_table(chat, user, "")
     elif msg.get("voice") or msg.get("audio") or msg.get("video_note"):
@@ -137,16 +162,19 @@ async def allowed(chat: int, user: dict) -> bool:
 async def cmd_start(chat: int, user: dict, payload: str) -> None:
     name = user_name(user)
     if app.storage.claim_owner(user["id"], name):
+        await set_menu_button(chat, user["id"])
         await app.tg.send(chat, f"👋 Привет, {escape(name)}! Ты владелец бота.\n\n"
                                 "Чтобы подключить жену/мужа — отправь /invite и перешли ссылку.\n\n" + HELP,
-                          reply_markup=MENU)
+                          reply_markup=menu(user["id"]))
         return
     if app.storage.is_allowed(user["id"]):
-        await app.tg.send(chat, f"👋 С возвращением, {escape(name)}!\n\n" + HELP, reply_markup=MENU)
+        await set_menu_button(chat, user["id"])
+        await app.tg.send(chat, f"👋 С возвращением, {escape(name)}!\n\n" + HELP, reply_markup=menu(user["id"]))
         return
     if payload and app.storage.use_invite(payload, user["id"]):
         app.storage.add_user(user["id"], name, "member")
-        await app.tg.send(chat, f"👋 Привет, {escape(name)}! Доступ открыт.\n\n" + HELP, reply_markup=MENU)
+        await set_menu_button(chat, user["id"])
+        await app.tg.send(chat, f"👋 Привет, {escape(name)}! Доступ открыт.\n\n" + HELP, reply_markup=menu(user["id"]))
         for uid, _, role in app.storage.users():
             if role == "owner":
                 try:
@@ -157,8 +185,16 @@ async def cmd_start(chat: int, user: dict, payload: str) -> None:
     await app.tg.send(chat, CLOSED)
 
 
+async def cmd_app(chat: int, user: dict, args: str) -> None:
+    await set_menu_button(chat, user["id"])
+    await app.tg.send(chat, "Бюджет за месяц — графики, категории и все записи:",
+                      reply_markup={"inline_keyboard": [[{"text": "📊 Открыть бюджет",
+                                                          "web_app": {"url": webapp_link(user["id"])}}]]})
+    await app.tg.send(chat, "Кнопка «📊 Бюджет» теперь внизу, рядом с полем ввода.", reply_markup=menu(user["id"]))
+
+
 async def cmd_help(chat: int, user: dict, args: str) -> None:
-    await app.tg.send(chat, HELP, reply_markup=MENU)
+    await app.tg.send(chat, HELP, reply_markup=menu(user["id"]))
 
 
 async def cmd_invite(chat: int, user: dict, args: str) -> None:

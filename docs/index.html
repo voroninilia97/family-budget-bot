@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Семейный бюджет</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-secondary-bg-color, #f1f2f6);
+    --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #ffffff));
+    --text: var(--tg-theme-text-color, #111827);
+    --hint: var(--tg-theme-hint-color, #8a8f98);
+    --accent: var(--tg-theme-button-color, #2f80ed);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --red: #e5484d;
+    --green: #2fa66b;
+    --line: rgba(127, 127, 127, .16);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", Roboto, "Segoe UI", sans-serif; }
+  .wrap { max-width: 560px; margin: 0 auto; padding: 12px 12px 40px; }
+  .card { background: var(--card); border-radius: 16px; padding: 14px 16px; margin-bottom: 12px; }
+  .month { display: flex; align-items: center; justify-content: space-between; padding: 6px 4px 12px; }
+  .month h1 { font-size: 20px; margin: 0; font-weight: 700; text-transform: capitalize; }
+  .navbtn { width: 40px; height: 40px; border-radius: 50%; border: 0; background: var(--card); color: var(--text);
+            font-size: 20px; cursor: pointer; }
+  .navbtn:disabled { opacity: .3; }
+  .chips { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 10px; scrollbar-width: none; }
+  .chip { flex: none; padding: 7px 13px; border-radius: 18px; background: var(--card); color: var(--text);
+          border: 0; font-size: 14px; cursor: pointer; }
+  .chip.on { background: var(--accent); color: var(--accent-text); }
+  .totals { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .total .lbl { color: var(--hint); font-size: 13px; }
+  .total .val { font-size: 22px; font-weight: 700; margin-top: 2px; white-space: nowrap; }
+  .exp .val { color: var(--red); } .inc .val { color: var(--green); }
+  .balance { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: baseline;
+             border-top: 1px solid var(--line); padding-top: 10px; }
+  .balance .val { font-size: 17px; }
+  h2 { font-size: 13px; font-weight: 600; color: var(--hint); text-transform: uppercase; letter-spacing: .04em;
+       margin: 4px 0 10px; }
+  .cat { margin-bottom: 11px; cursor: pointer; }
+  .cat .row { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; margin-bottom: 5px; }
+  .cat .row b { font-weight: 600; white-space: nowrap; }
+  .cat .pct { color: var(--hint); font-weight: 400; margin-left: 6px; }
+  .bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 4px; }
+  .cat.dim { opacity: .35; }
+  .who { display: flex; gap: 10px; }
+  .who div { flex: 1; background: var(--bg); border-radius: 12px; padding: 10px 12px; }
+  .who .n { color: var(--hint); font-size: 13px; } .who .v { font-weight: 700; margin-top: 2px; }
+  .day { color: var(--hint); font-size: 13px; font-weight: 600; margin: 14px 0 4px; }
+  .day:first-child { margin-top: 0; }
+  .op { display: flex; align-items: center; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .op:last-child { border-bottom: 0; }
+  .dot { flex: none; width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center;
+         font-size: 17px; color: #fff; }
+  .op .mid { flex: 1; min-width: 0; }
+  .op .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .op .s { color: var(--hint); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .op .amt { font-weight: 700; white-space: nowrap; }
+  .op .amt.in { color: var(--green); }
+  .empty, .msg { text-align: center; color: var(--hint); padding: 30px 10px; }
+  .msg b { display: block; color: var(--text); font-size: 17px; margin-bottom: 6px; }
+  .spin { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%;
+          margin: 40px auto; animation: r 0.8s linear infinite; }
+  @keyframes r { to { transform: rotate(360deg); } }
+  .sheet-bg { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none; z-index: 10; }
+  .sheet { position: fixed; left: 0; right: 0; bottom: 0; background: var(--card); border-radius: 18px 18px 0 0;
+           padding: 16px 16px calc(18px + env(safe-area-inset-bottom)); z-index: 11; max-height: 85vh; overflow-y: auto;
+           transform: translateY(110%); transition: transform .22s ease, visibility .22s; visibility: hidden;
+           max-width: 560px; margin: 0 auto; }
+  .sheet.open { transform: none; visibility: visible; }
+  .sheet h3 { margin: 0 0 2px; font-size: 18px; } .sheet .sub { color: var(--hint); font-size: 13px; margin-bottom: 14px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+  .grid button { padding: 10px 8px; border-radius: 12px; border: 0; background: var(--bg); color: var(--text);
+                 font-size: 14px; cursor: pointer; text-align: left; }
+  .grid button.on { background: var(--accent); color: var(--accent-text); }
+  .actions { display: flex; gap: 8px; }
+  .actions button { flex: 1; padding: 12px; border-radius: 12px; border: 0; font-size: 15px; font-weight: 600; cursor: pointer; }
+  .b-type { background: var(--bg); color: var(--text); }
+  .b-del { background: rgba(229,72,77,.12); color: var(--red); }
+  .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: rgba(0,0,0,.8); color: #fff;
+           padding: 9px 16px; border-radius: 18px; font-size: 14px; z-index: 20; display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="month">
+    <button class="navbtn" id="prev" aria-label="Предыдущий месяц">‹</button>
+    <h1 id="title">…</h1>
+    <button class="navbtn" id="next" aria-label="Следующий месяц">›</button>
+  </div>
+  <div id="main"><div class="spin"></div></div>
+</div>
+<div class="sheet-bg" id="sheetBg"></div>
+<div class="sheet" id="sheet"></div>
+<div class="toast" id="toast"></div>
+
+<script>
+const EXPENSE = ["Продукты", "Кафе и рестораны", "Транспорт", "Авто", "Жильё и ЖКХ", "Связь и интернет",
+  "Здоровье", "Красота и уход", "Одежда и обувь", "Дом и техника", "Дети", "Развлечения", "Путешествия",
+  "Подарки", "Подписки", "Образование", "Прочие расходы"];
+const INCOME = ["Зарплата", "Подработка", "Подарки", "Возврат и кэшбэк", "Инвестиции", "Прочие доходы"];
+const ICON = {"Продукты": "🛒", "Кафе и рестораны": "☕", "Транспорт": "🚕", "Авто": "⛽", "Жильё и ЖКХ": "🏠",
+  "Связь и интернет": "📱", "Здоровье": "💊", "Красота и уход": "💅", "Одежда и обувь": "👕", "Дом и техника": "🛋",
+  "Дети": "🧸", "Развлечения": "🎬", "Путешествия": "✈️", "Подарки": "🎁", "Подписки": "🔁", "Образование": "📚",
+  "Прочие расходы": "•", "Зарплата": "💼", "Подработка": "🧰", "Возврат и кэшбэк": "↩️", "Инвестиции": "📈",
+  "Прочие доходы": "•"};
+const COLORS = ["#4f7cff", "#f5a524", "#2fa66b", "#e5484d", "#8e4ec6", "#12a5c7", "#f76b15", "#d6409f",
+  "#7c8a3a", "#3e63dd", "#e2a336", "#30a46c", "#ad7f58", "#6e56cf", "#0d74ce", "#c2298a", "#8b8d98"];
+const MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь",
+  "октябрь", "ноябрь", "декабрь"];
+
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+const hp = new URLSearchParams(location.hash.slice(1));
+const API = hp.get("api"), TOKEN = hp.get("t");
+
+const now = new Date();
+let ym = [now.getFullYear(), now.getMonth()];   // месяц: [год, 0..11]
+let rows = [], cur = null, who = null, catFilter = null;
+const cache = {};
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const pad = (n) => String(n).padStart(2, "0");
+const ymKey = ([y, m]) => `${y}-${pad(m + 1)}`;
+const isIncome = (r) => String(r.type).toLowerCase().startsWith("доход");
+const catColor = (c) => COLORS[Math.max(0, EXPENSE.indexOf(c)) % COLORS.length];
+
+function money(v, c) {
+  const n = Math.round(v * 100) / 100;
+  const s = n.toLocaleString("ru-RU", {maximumFractionDigits: Number.isInteger(n) ? 0 : 2});
+  return `${s} ${c || ""}`.trim();
+}
+
+async function api(action, extra = {}) {
+  // text/plain — «простой» запрос без предварительного CORS-запроса; Apps Script сам вернёт JSON.
+  const res = await fetch(API, {method: "POST", body: JSON.stringify({token: TOKEN, action, ...extra})});
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || "ошибка");
+  return data;
+}
+
+function toast(t) { const el = $("toast"); el.textContent = t; el.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => el.style.display = "none", 1800); }
+
+function showError(e) {
+  const auth = String(e.message) === "auth";
+  $("main").innerHTML = `<div class="card msg"><b>${auth ? "Ссылка устарела" : "Не удалось загрузить"}</b>
+    ${auth ? "Закрой окно и нажми «📊 Бюджет» в боте ещё раз." : "Проверь интернет и потяни вниз или открой снова."}
+    ${auth ? "" : `<div style="margin-top:8px;font-size:12px">${esc(e.message)}</div>`}</div>`;
+}
+
+async function load(force = false) {
+  const key = ymKey(ym);
+  $("title").textContent = `${MONTHS[ym[1]]} ${ym[0]}`;
+  $("next").disabled = key >= ymKey([now.getFullYear(), now.getMonth()]);
+  if (!API || !TOKEN) { showError(new Error("auth")); return; }
+  if (!cache[key] || force) {
+    $("main").innerHTML = '<div class="spin"></div>';
+    const [y, m] = ym;
+    const to = m === 11 ? `${y + 1}-01-01` : `${y}-${pad(m + 2)}-01`;
+    try { cache[key] = (await api("list", {from: `${key}-01`, to})).rows; }
+    catch (e) { showError(e); return; }
+  }
+  rows = cache[key];
+  const curs = countBy(rows, r => r.currency);
+  if (!cur || !curs[cur]) cur = Object.keys(curs).sort((a, b) => curs[b] - curs[a])[0] || null;
+  render();
+}
+
+function countBy(list, f) { const o = {}; list.forEach(r => { const k = f(r); o[k] = (o[k] || 0) + 1; }); return o; }
+function sumBy(list, f) { const o = {}; list.forEach(r => { const k = f(r); o[k] = (o[k] || 0) + (Number(r.amount) || 0); }); return o; }
+
+function render() {
+  if (!rows.length) { $("main").innerHTML = '<div class="card empty">В этом месяце записей нет.<br>Отправь боту голосовое — оно появится здесь.</div>'; return; }
+  const curList = Object.keys(countBy(rows, r => r.currency));
+  const people = Object.keys(countBy(rows, r => r.who)).filter(Boolean);
+  const inCur = rows.filter(r => r.currency === cur);
+  const view = inCur.filter(r => !who || r.who === who);
+  const exp = view.filter(r => !isIncome(r)), inc = view.filter(isIncome);
+  const E = exp.reduce((s, r) => s + Number(r.amount || 0), 0), I = inc.reduce((s, r) => s + Number(r.amount || 0), 0);
+  const B = I - E;
+  let h = "";
+
+  if (curList.length > 1 || people.length > 1) {
+    h += '<div class="chips">';
+    if (curList.length > 1) curList.forEach(c => h += `<button class="chip ${c === cur ? "on" : ""}" data-cur="${esc(c)}">${esc(c)}</button>`);
+    if (people.length > 1) {
+      h += `<button class="chip ${!who ? "on" : ""}" data-who="">Все</button>`;
+      people.forEach(p => h += `<button class="chip ${p === who ? "on" : ""}" data-who="${esc(p)}">${esc(p)}</button>`);
+    }
+    h += "</div>";
+  }
+
+  h += `<div class="card totals">
+    <div class="total exp"><div class="lbl">Расходы</div><div class="val">${money(E, cur)}</div></div>
+    <div class="total inc"><div class="lbl">Доходы</div><div class="val">${money(I, cur)}</div></div>
+    <div class="balance"><span class="lbl" style="color:var(--hint)">Баланс</span>
+      <span class="val" style="color:${B >= 0 ? "var(--green)" : "var(--red)"}">${B > 0 ? "+" : ""}${money(B, cur)}</span></div>
+  </div>`;
+
+  const cats = Object.entries(sumBy(exp, r => r.category)).sort((a, b) => b[1] - a[1]);
+  if (cats.length) {
+    const max = cats[0][1];
+    h += '<div class="card"><h2>Расходы по категориям</h2>';
+    cats.forEach(([c, v]) => {
+      h += `<div class="cat ${catFilter && catFilter !== c ? "dim" : ""}" data-cat="${esc(c)}">
+        <div class="row"><span>${ICON[c] || "•"} ${esc(c)}</span><b>${money(v, cur)}<span class="pct">${Math.round(v / E * 100)}%</span></b></div>
+        <div class="bar"><i style="width:${Math.max(3, v / max * 100)}%;background:${catColor(c)}"></i></div></div>`;
+    });
+    h += "</div>";
+  }
+
+  if (!who && people.length > 1) {
+    const byWho = sumBy(inCur.filter(r => !isIncome(r)), r => r.who);
+    h += '<div class="card"><h2>Кто сколько потратил</h2><div class="who">';
+    Object.entries(byWho).sort((a, b) => b[1] - a[1]).forEach(([p, v]) =>
+      h += `<div><div class="n">${esc(p)}</div><div class="v">${money(v, cur)}</div></div>`);
+    h += "</div></div>";
+  }
+
+  const list = view.filter(r => !catFilter || r.category === catFilter)
+    .sort((a, b) => (b.date + b.id).localeCompare(a.date + a.id));
+  h += `<div class="card"><h2>${catFilter ? esc(catFilter) + " · " : ""}Записи (${list.length})</h2>`;
+  let day = "";
+  list.forEach(r => {
+    if (r.date !== day) { day = r.date; h += `<div class="day">${dayLabel(day)}</div>`; }
+    const inc = isIncome(r);
+    h += `<div class="op" data-id="${esc(r.id)}">
+      <div class="dot" style="background:${inc ? "var(--green)" : catColor(r.category)}">${ICON[r.category] || "•"}</div>
+      <div class="mid"><div class="t">${esc(r.comment || r.category)}</div>
+        <div class="s">${esc(r.category)}${r.who ? " · " + esc(r.who) : ""}</div></div>
+      <div class="amt ${inc ? "in" : ""}">${inc ? "+" : "−"}${money(Number(r.amount), r.currency)}</div></div>`;
+  });
+  h += "</div>";
+  $("main").innerHTML = h;
+}
+
+function dayLabel(iso) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y, m - 1, d), t = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.round((t - dt) / 86400000);
+  if (diff === 0) return "Сегодня";
+  if (diff === 1) return "Вчера";
+  return dt.toLocaleDateString("ru-RU", {day: "numeric", month: "long", weekday: "short"});
+}
+
+// ---- правка записи ----
+function openSheet(r) {
+  const inc = isIncome(r), cats = inc ? INCOME : EXPENSE;
+  $("sheet").innerHTML = `<h3>${inc ? "+" : "−"}${money(Number(r.amount), r.currency)} · ${esc(r.comment || r.category)}</h3>
+    <div class="sub">${dayLabel(r.date)}${r.who ? " · " + esc(r.who) : ""}</div>
+    <div class="grid">${cats.map(c => `<button class="${c === r.category ? "on" : ""}" data-set="${esc(c)}">${ICON[c] || "•"} ${esc(c)}</button>`).join("")}</div>
+    <div class="actions"><button class="b-type" data-type="1">${inc ? "🔻 Это расход" : "🟢 Это доход"}</button>
+      <button class="b-del" data-del="1">Удалить</button></div>`;
+  $("sheet").dataset.id = r.id;
+  $("sheetBg").style.display = "block";
+  requestAnimationFrame(() => $("sheet").classList.add("open"));
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+}
+function closeSheet() { $("sheet").classList.remove("open"); $("sheetBg").style.display = "none"; }
+
+async function change(r, fields) {
+  closeSheet();
+  const old = {...r};
+  Object.assign(r, fields);
+  render();
+  try { await api("update", {id: r.id, fields}); toast("Сохранено"); }
+  catch (e) { Object.assign(r, old); render(); toast("Не сохранилось: " + e.message); }
+}
+
+async function remove(r) {
+  const go = () => new Promise(res => tg && tg.showConfirm ? tg.showConfirm("Удалить эту запись?", res) : res(confirm("Удалить эту запись?")));
+  if (!(await go())) return;
+  closeSheet();
+  const key = ymKey(ym), idx = cache[key].indexOf(r);
+  cache[key].splice(idx, 1); rows = cache[key]; render();
+  try { await api("delete", {id: r.id}); toast("Удалено"); }
+  catch (e) { cache[key].splice(idx, 0, r); render(); toast("Не удалилось: " + e.message); }
+}
+
+document.addEventListener("click", (ev) => {
+  const t = ev.target.closest("[data-cur],[data-who],[data-cat],.op,[data-set],[data-type],[data-del]");
+  if (!t) return;
+  if (t.dataset.cur !== undefined) { cur = t.dataset.cur; catFilter = null; render(); }
+  else if (t.dataset.who !== undefined) { who = t.dataset.who || null; render(); }
+  else if (t.dataset.cat !== undefined) { catFilter = catFilter === t.dataset.cat ? null : t.dataset.cat; render(); }
+  else if (t.classList.contains("op")) { const r = rows.find(x => String(x.id) === t.dataset.id); if (r) openSheet(r); }
+  else {
+    const r = rows.find(x => String(x.id) === $("sheet").dataset.id);
+    if (!r) return;
+    if (t.dataset.set !== undefined) change(r, {category: t.dataset.set});
+    else if (t.dataset.type) {
+      const toInc = !isIncome(r);
+      change(r, {type: toInc ? "Доход" : "Расход", category: toInc ? "Прочие доходы" : "Прочие расходы"});
+    } else if (t.dataset.del) remove(r);
+  }
+});
+$("sheetBg").onclick = closeSheet;
+$("prev").onclick = () => { ym = ym[1] === 0 ? [ym[0] - 1, 11] : [ym[0], ym[1] - 1]; catFilter = null; load(); };
+$("next").onclick = () => { ym = ym[1] === 11 ? [ym[0] + 1, 0] : [ym[0], ym[1] + 1]; catFilter = null; load(); };
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(true); });
+load();
+</script>
+</body>
+</html>
