@@ -1,0 +1,2 @@
+aiogram==3.34.0
+google-genai==3.11.1
