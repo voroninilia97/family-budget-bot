@@ -17,7 +17,17 @@ ok()   { printf '  \033[1;32m✓ %s\033[0m\n' "$*"; }
 bad()  { printf '  \033[1;31m✖ %s\033[0m\n' "$*"; }
 die()  { printf '\n\033[1;31m✖ %s\033[0m\n' "$*"; exit 1; }
 ask()  { local v; if [ -n "${2:-}" ]; then read -r -p "$1 [$2]: " v </dev/tty; echo "${v:-$2}"; else read -r -p "$1: " v </dev/tty; echo "$v"; fi; }
-ask_secret() { local v; read -r -s -p "$1: " v </dev/tty; echo >&2; echo "$v"; }
+ask_secret() {
+  local v
+  read -r -s -p "$1: " v </dev/tty; echo >&2
+  v=$(printf '%s' "$v" | tr -d '[:space:]')
+  if [ -n "$v" ]; then
+    printf '  (получено %d символов: %s…)\n' "${#v}" "${v:0:6}" >&2
+  else
+    printf '  (пусто — вставка не сработала: попробуй Cmd+V, Ctrl+Shift+V или правый клик → «Вставить»)\n' >&2
+  fi
+  echo "$v"
+}
 
 [ "$(id -u)" -eq 0 ] || die "Запусти от root (в консоли DigitalOcean ты и так root)."
 
