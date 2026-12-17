@@ -25,11 +25,22 @@ avail_mb=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
 say "Свободно памяти: ${avail_mb} МБ (боту нужно около 40 МБ)"
 [ "$avail_mb" -ge 80 ] || die "Свободной памяти меньше 80 МБ — бот не влезет, не рискую остальными программами на сервере."
 
-say "Ставлю системные пакеты"
+say "Проверяю системные пакеты"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq git python3-venv curl >/dev/null
-ok "готово"
+if dpkg -s git curl python3-venv >/dev/null 2>&1; then
+  ok "всё уже стоит"
+else
+  # Ubuntu часто сама ставит обновления в фоне и держит блокировку apt — ждём её, а не падаем.
+  waited=0
+  while pgrep -fa unattended-upgrade | grep -qv shutdown; do
+    [ "$waited" -eq 0 ] && echo "  ⏳ Ubuntu сейчас ставит свои обновления — жду, пока закончит (обычно 1–5 минут)…"
+    sleep 10; waited=$((waited + 10))
+    [ "$waited" -ge 900 ] && die "Обновления Ubuntu идут дольше 15 минут. Перезагрузи сервер (reboot) и запусти команду снова."
+  done
+  apt-get -o DPkg::Lock::Timeout=600 update -qq
+  apt-get -o DPkg::Lock::Timeout=600 install -y -qq git python3-venv curl >/dev/null
+  ok "готово"
+fi
 
 say "Скачиваю код бота"
 if [ -d "$APP/.git" ]; then
