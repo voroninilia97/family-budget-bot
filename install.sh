@@ -22,8 +22,8 @@ ask_secret() { local v; read -r -s -p "$1: " v </dev/tty; echo >&2; echo "$v"; }
 [ "$(id -u)" -eq 0 ] || die "Запусти от root (в консоли DigitalOcean ты и так root)."
 
 avail_mb=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
-say "Свободно памяти: ${avail_mb} МБ (боту нужно около 100 МБ)"
-[ "$avail_mb" -ge 150 ] || die "Свободной памяти меньше 150 МБ — бот не влезет, не рискую остальными программами на сервере."
+say "Свободно памяти: ${avail_mb} МБ (боту нужно около 40 МБ)"
+[ "$avail_mb" -ge 80 ] || die "Свободной памяти меньше 80 МБ — бот не влезет, не рискую остальными программами на сервере."
 
 say "Ставлю системные пакеты"
 export DEBIAN_FRONTEND=noninteractive
@@ -39,7 +39,7 @@ else
 fi
 ok "код в $APP"
 
-say "Ставлю библиотеки Python (1–3 минуты)"
+say "Ставлю библиотеку Python (около минуты)"
 python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/pip" install -q --disable-pip-version-check -r "$APP/requirements.txt"
 ok "готово"
@@ -111,8 +111,8 @@ WorkingDirectory=$APP
 ExecStart=$APP/.venv/bin/python -m bot.main
 Restart=always
 RestartSec=5
-MemoryHigh=200M
-MemoryMax=250M
+MemoryHigh=80M
+MemoryMax=120M
 Nice=5
 
 [Install]

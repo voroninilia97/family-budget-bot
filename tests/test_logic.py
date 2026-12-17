@@ -2,7 +2,8 @@ from datetime import date
 
 import pytest
 
-from bot.parser import INCOME_CATEGORIES, _Op, _Result, build_system_prompt, normalize
+from bot.parser import (INCOME_CATEGORIES, GeminiParser, build_system_prompt, normalize, parse_json,
+                        response_text)
 from bot.storage import Storage
 from bot.texts import batch_text, money, month_bounds, shift_month, stats_text
 
@@ -13,16 +14,18 @@ def op(**kw):
     base = dict(type="expense", amount=100, currency="usd", category="Продукты", comment="Лента",
                 date="2026-12-17")
     base.update(kw)
-    return _Op(**base)
+    return base
 
 
 def test_normalize_fixes_bad_fields():
-    raw = _Result(transcript=" хлеб ", note="", operations=[
+    raw = dict(transcript=" хлеб ", note="", operations=[
         op(),
         op(amount=-50, category="Еда", date="2027-01-01"),           # чужая категория, будущая дата
         op(type="income", category="Продукты", currency="баты"),     # доход с категорией расхода
         op(amount=0),                                                 # пустая сумма — выкидываем
         op(date="вчера"),                                             # мусор в дате
+        op(amount="сто"),                                             # не число — выкидываем
+        "мусор",
     ])
     res = normalize(raw, TODAY, "THB")
     assert res.transcript == "хлеб"
@@ -108,3 +111,32 @@ def test_pick_models():
         "gemini-flash-latest", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash")
     assert pick_models(("x",), ["gemini-3.1-flash-lite"]) == ("gemini-3.1-flash-lite",)
     assert pick_models(("x",), []) == ("x",)
+
+
+def test_normalize_string_amount_and_garbage():
+    res = normalize({"operations": [op(amount="1 500,50")]}, TODAY, "USD")
+    assert res.operations[0].amount == 1500.5 and res.transcript == "" and res.note == ""
+    with pytest.raises(ValueError):
+        normalize(["не объект"], TODAY, "USD")
+
+
+def test_response_text_and_json():
+    data = {"candidates": [{"content": {"parts": [{"text": "думаю…", "thought": True},
+                                                  {"text": '```json\n{"a": 1}\n```'}]}}]}
+    assert parse_json(response_text(data)) == {"a": 1}
+    with pytest.raises(ValueError):
+        response_text({"promptFeedback": {"blockReason": "SAFETY"}})
+    with pytest.raises(ValueError):
+        response_text({"candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]})
+
+
+def test_build_body():
+    p = GeminiParser("k", ("m",), "THB")
+    b = p.build_body(TODAY, None, b"\x00\x01", "audio/ogg")
+    parts = b["contents"][0]["parts"]
+    assert parts[0]["inlineData"] == {"mimeType": "audio/ogg", "data": "AAE="}
+    assert b["generationConfig"]["responseSchema"]["type"] == "OBJECT"
+    b2 = p.build_body(TODAY, "кофе 5", None, "audio/ogg", with_schema=False)
+    assert "responseSchema" not in b2["generationConfig"]
+    assert "ТОЛЬКО JSON" in b2["systemInstruction"]["parts"][0]["text"]
+    assert b2["contents"][0]["parts"] == [{"text": "Сообщение: кофе 5"}]

@@ -1,4 +1,7 @@
-"""Telegram-бот семейного бюджета: голосовое/текст → Gemini → Google-таблица."""
+"""Telegram-бот семейного бюджета: голосовое/текст → Gemini → Google-таблица.
+
+Без тяжёлых фреймворков: Telegram и Gemini — прямые HTTP-запросы через aiohttp (~40 МБ памяти).
+"""
 from __future__ import annotations
 
 import asyncio
@@ -6,33 +9,21 @@ import logging
 import secrets
 from datetime import date, datetime
 
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import (
-    BotCommand,
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    Message,
-    ReplyKeyboardMarkup,
-)
-from aiogram.utils.deep_linking import create_start_link
+import aiohttp
 
 from .config import Config
 from .parser import EXPENSE_CATEGORIES, INCOME_CATEGORIES, GeminiParser, ParseError
 from .sheets import Sheet, SheetError
 from .storage import Batch, Storage
 from .texts import batch_text, escape, month_bounds, shift_month, stats_text
+from .tg import Telegram, TelegramError, inline
 
 log = logging.getLogger("budget-bot")
 
 BTN_STATS = "📊 Статистика"
 BTN_TABLE = "📋 Таблица"
 MAX_VOICE_SECONDS = 300
+CLOSED = "🔒 Это закрытый семейный бот. Попроси владельца прислать приглашение."
 
 HELP = (
     "Просто отправь голосовое или напиши текстом, например:\n"
@@ -48,28 +39,33 @@ HELP = (
     "/invite — пригласить жену/мужа (только владелец)"
 )
 
-router = Router()
+COMMANDS = [
+    ("stat", "Расходы и доходы за месяц"),
+    ("table", "Открыть таблицу"),
+    ("undo", "Отменить последнюю запись"),
+    ("name", "Как подписывать меня в таблице"),
+    ("invite", "Пригласить жену/мужа"),
+    ("help", "Как пользоваться"),
+]
+
+MENU = {
+    "keyboard": [[{"text": BTN_STATS}, {"text": BTN_TABLE}]],
+    "resize_keyboard": True,
+    "is_persistent": True,
+    "input_field_placeholder": "Голосовое или текст: «кофе 5»",
+}
 
 
 class App:
-    """Всё, что нужно обработчикам: настройки, база, таблица, Gemini."""
-
     cfg: Config
     storage: Storage
     sheet: Sheet
     parser: GeminiParser
+    tg: Telegram
+    username: str = ""
 
 
 app = App()
-
-
-def menu_kb() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_TABLE)]],
-        resize_keyboard=True,
-        is_persistent=True,
-        input_field_placeholder="Голосовое или текст: «кофе 5»",
-    )
 
 
 def today() -> date:
@@ -80,80 +76,110 @@ def new_row_id() -> str:
     return secrets.token_hex(5)
 
 
-# ---------- доступ ----------
+def user_name(user: dict) -> str:
+    return user.get("first_name") or user.get("username") or str(user["id"])
 
-async def guard(message: Message) -> bool:
-    user = message.from_user
-    if user and app.storage.is_allowed(user.id):
+
+# ---------- маршрутизация ----------
+
+async def handle_update(upd: dict) -> None:
+    if "message" in upd:
+        await on_message(upd["message"])
+    elif "callback_query" in upd:
+        await on_callback(upd["callback_query"])
+
+
+async def on_message(msg: dict) -> None:
+    user = msg.get("from")
+    if not user or user.get("is_bot"):
+        return
+    chat = msg["chat"]["id"]
+    text = (msg.get("text") or "").strip()
+
+    if text.startswith("/"):
+        cmd, _, args = text.partition(" ")
+        cmd = cmd[1:].split("@")[0].lower()
+        if cmd == "start":
+            await cmd_start(chat, user, args.strip())
+            return
+        if not await allowed(chat, user):
+            return
+        handler = {"help": cmd_help, "invite": cmd_invite, "name": cmd_name, "table": cmd_table,
+                   "stat": cmd_stat, "undo": cmd_undo}.get(cmd)
+        if handler:
+            await handler(chat, user, args.strip())
+        return
+
+    if not await allowed(chat, user):
+        return
+    if text == BTN_STATS:
+        await cmd_stat(chat, user, "")
+    elif text == BTN_TABLE:
+        await cmd_table(chat, user, "")
+    elif msg.get("voice") or msg.get("audio") or msg.get("video_note"):
+        await on_voice(msg)
+    elif text:
+        status = await app.tg.send(chat, "✍️ Разбираю…", reply_to=msg["message_id"])
+        await record(user, chat, status["message_id"], text=text)
+    else:
+        await app.tg.send(chat, "Пришли голосовое или текст — фото и прочее я не понимаю.")
+
+
+async def allowed(chat: int, user: dict) -> bool:
+    if app.storage.is_allowed(user["id"]):
         return True
-    await message.answer("🔒 Это закрытый семейный бот. Попроси владельца прислать приглашение.")
+    await app.tg.send(chat, CLOSED)
     return False
 
 
-@router.message(CommandStart())
-async def cmd_start(message: Message, command: CommandObject) -> None:
-    user = message.from_user
-    if user is None:
+# ---------- команды ----------
+
+async def cmd_start(chat: int, user: dict, payload: str) -> None:
+    name = user_name(user)
+    if app.storage.claim_owner(user["id"], name):
+        await app.tg.send(chat, f"👋 Привет, {escape(name)}! Ты владелец бота.\n\n"
+                                "Чтобы подключить жену/мужа — отправь /invite и перешли ссылку.\n\n" + HELP,
+                          reply_markup=MENU)
         return
-    name = user.first_name or user.username or str(user.id)
-    if app.storage.claim_owner(user.id, name):
-        await message.answer(
-            f"👋 Привет, {escape(name)}! Ты владелец бота.\n\n"
-            "Чтобы подключить жену/мужа — отправь /invite и перешли ссылку.\n\n" + HELP,
-            reply_markup=menu_kb(),
-        )
+    if app.storage.is_allowed(user["id"]):
+        await app.tg.send(chat, f"👋 С возвращением, {escape(name)}!\n\n" + HELP, reply_markup=MENU)
         return
-    if app.storage.is_allowed(user.id):
-        await message.answer(f"👋 С возвращением, {escape(name)}!\n\n" + HELP, reply_markup=menu_kb())
-        return
-    if command.args and app.storage.use_invite(command.args.strip(), user.id):
-        app.storage.add_user(user.id, name, "member")
-        await message.answer(f"👋 Привет, {escape(name)}! Доступ открыт.\n\n" + HELP, reply_markup=menu_kb())
+    if payload and app.storage.use_invite(payload, user["id"]):
+        app.storage.add_user(user["id"], name, "member")
+        await app.tg.send(chat, f"👋 Привет, {escape(name)}! Доступ открыт.\n\n" + HELP, reply_markup=MENU)
         for uid, _, role in app.storage.users():
             if role == "owner":
                 try:
-                    await message.bot.send_message(uid, f"✅ {escape(name)} подключился(-ась) к боту.")
-                except TelegramBadRequest:
+                    await app.tg.send(uid, f"✅ {escape(name)} подключился(-ась) к боту.")
+                except TelegramError:
                     pass
         return
-    await message.answer("🔒 Это закрытый семейный бот. Попроси владельца прислать приглашение.")
+    await app.tg.send(chat, CLOSED)
 
 
-@router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    if await guard(message):
-        await message.answer(HELP, reply_markup=menu_kb())
+async def cmd_help(chat: int, user: dict, args: str) -> None:
+    await app.tg.send(chat, HELP, reply_markup=MENU)
 
 
-@router.message(Command("invite"))
-async def cmd_invite(message: Message) -> None:
-    if not await guard(message):
+async def cmd_invite(chat: int, user: dict, args: str) -> None:
+    if not app.storage.is_owner(user["id"]):
+        await app.tg.send(chat, "Приглашать может только владелец бота.")
         return
-    if not app.storage.is_owner(message.from_user.id):
-        await message.answer("Приглашать может только владелец бота.")
-        return
-    code = app.storage.create_invite(message.from_user.id)
-    link = await create_start_link(message.bot, code)
-    await message.answer(
-        "Перешли эту ссылку жене/мужу — по ней откроется бот с доступом:\n\n"
-        f"{link}\n\nСсылка одноразовая, действует 7 дней."
-    )
+    code = app.storage.create_invite(user["id"])
+    await app.tg.send(chat, "Перешли эту ссылку жене/мужу — по ней откроется бот с доступом:\n\n"
+                            f"https://t.me/{app.username}?start={code}\n\n"
+                            "Ссылка одноразовая, действует 7 дней.")
 
 
-@router.message(Command("name"))
-async def cmd_name(message: Message, command: CommandObject) -> None:
-    if not await guard(message):
-        return
-    name = (command.args or "").strip()[:40]
+async def cmd_name(chat: int, user: dict, args: str) -> None:
+    name = args[:40]
     if not name:
-        current = app.storage.user_name(message.from_user.id)
-        await message.answer(f"Сейчас в таблице ты — <b>{escape(current or '?')}</b>.\nИзменить: /name Илья")
+        current = app.storage.user_name(user["id"])
+        await app.tg.send(chat, f"Сейчас в таблице ты — <b>{escape(current or '?')}</b>.\nИзменить: /name Илья")
         return
-    app.storage.set_name(message.from_user.id, name)
-    await message.answer(f"Готово, новые записи будут подписаны: <b>{escape(name)}</b>")
+    app.storage.set_name(user["id"], name)
+    await app.tg.send(chat, f"Готово, новые записи будут подписаны: <b>{escape(name)}</b>")
 
-
-# ---------- таблица и статистика ----------
 
 async def sheet_url() -> str | None:
     url = app.storage.get("sheet_url")
@@ -168,17 +194,12 @@ async def sheet_url() -> str | None:
     return info.get("url")
 
 
-@router.message(Command("table"))
-@router.message(F.text == BTN_TABLE)
-async def cmd_table(message: Message) -> None:
-    if not await guard(message):
-        return
+async def cmd_table(chat: int, user: dict, args: str) -> None:
     url = await sheet_url()
     if not url:
-        await message.answer("😵 Не достучался до таблицы. Попробуй позже.")
+        await app.tg.send(chat, "😵 Не достучался до таблицы. Попробуй позже.")
         return
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📋 Открыть таблицу", url=url)]])
-    await message.answer("Ваша таблица:", reply_markup=kb)
+    await app.tg.send(chat, "Ваша таблица:", reply_markup=inline([[("📋 Открыть таблицу", url)]]))
 
 
 def row_to_stat(r: dict) -> dict:
@@ -193,12 +214,12 @@ def row_to_stat(r: dict) -> dict:
     }
 
 
-def stats_kb(ym: str) -> InlineKeyboardMarkup:
+def stats_kb(ym: str) -> dict:
     prev_ym, next_ym = shift_month(ym, -1), shift_month(ym, 1)
-    row = [InlineKeyboardButton(text=f"◀️ {prev_ym}", callback_data=f"s:{prev_ym}")]
+    row = [(f"◀️ {prev_ym}", f"s:{prev_ym}")]
     if next_ym <= today().strftime("%Y-%m"):
-        row.append(InlineKeyboardButton(text=f"{next_ym} ▶️", callback_data=f"s:{next_ym}"))
-    return InlineKeyboardMarkup(inline_keyboard=[row])
+        row.append((f"{next_ym} ▶️", f"s:{next_ym}"))
+    return inline([row])
 
 
 async def build_stats(ym: str) -> str:
@@ -207,70 +228,57 @@ async def build_stats(ym: str) -> str:
     return stats_text([row_to_stat(r) for r in rows], ym)
 
 
-@router.message(Command("stat"))
-@router.message(F.text == BTN_STATS)
-async def cmd_stat(message: Message) -> None:
-    if not await guard(message):
-        return
+async def cmd_stat(chat: int, user: dict, args: str) -> None:
     ym = today().strftime("%Y-%m")
     try:
         text = await build_stats(ym)
     except SheetError as e:
-        await message.answer(f"😵 Не смог прочитать таблицу: {escape(str(e))}")
+        await app.tg.send(chat, f"😵 Не смог прочитать таблицу: {escape(str(e))}")
         return
-    await message.answer(text, reply_markup=stats_kb(ym))
+    await app.tg.send(chat, text, reply_markup=stats_kb(ym))
 
 
-@router.callback_query(F.data.startswith("s:"))
-async def cb_stats(cq: CallbackQuery) -> None:
-    if not app.storage.is_allowed(cq.from_user.id):
-        await cq.answer("Нет доступа", show_alert=True)
+async def undo_batch(batch: Batch) -> None:
+    await app.sheet.delete([op["id"] for op in batch.ops])
+    app.storage.mark_undone(batch.batch_id)
+
+
+async def cmd_undo(chat: int, user: dict, args: str) -> None:
+    batch = app.storage.last_batch(user["id"])
+    if not batch:
+        await app.tg.send(chat, "Нечего отменять.")
         return
-    ym = cq.data[2:]
     try:
-        text = await build_stats(ym)
+        await undo_batch(batch)
     except SheetError as e:
-        await cq.answer(f"Таблица не ответила: {e}"[:190], show_alert=True)
+        await app.tg.send(chat, f"😵 Таблица не ответила: {escape(str(e))}")
         return
-    try:
-        await cq.message.edit_text(text, reply_markup=stats_kb(ym))
-    except TelegramBadRequest:
-        pass
-    await cq.answer()
+    await app.tg.send(chat, batch_text(batch.ops, "", today(), undone=True))
 
 
 # ---------- запись операций ----------
 
-def batch_kb(batch_id: str, n: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="❌ Отменить", callback_data=f"u:{batch_id}"),
-        InlineKeyboardButton(text="✏️ Исправить", callback_data=f"e:{batch_id}" if n > 1 else f"p:{batch_id}:0"),
-    ]])
+def batch_kb(batch_id: str, n: int) -> dict:
+    return inline([[("❌ Отменить", f"u:{batch_id}"),
+                    ("✏️ Исправить", f"e:{batch_id}" if n > 1 else f"p:{batch_id}:0")]])
 
 
-def pick_op_kb(batch: Batch) -> InlineKeyboardMarkup:
-    nums = [InlineKeyboardButton(text=str(i + 1), callback_data=f"p:{batch.batch_id}:{i}")
-            for i in range(len(batch.ops))]
+def pick_op_kb(batch: Batch) -> dict:
+    nums = [(str(i + 1), f"p:{batch.batch_id}:{i}") for i in range(len(batch.ops))]
     rows = [nums[i:i + 5] for i in range(0, len(nums), 5)]
-    rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"b:{batch.batch_id}")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    rows.append([("↩️ Назад", f"b:{batch.batch_id}")])
+    return inline(rows)
 
 
-def category_kb(batch: Batch, idx: int) -> InlineKeyboardMarkup:
+def category_kb(batch: Batch, idx: int) -> dict:
     op = batch.ops[idx]
     cats = EXPENSE_CATEGORIES if op["type"] == "expense" else INCOME_CATEGORIES
-    buttons = [
-        InlineKeyboardButton(text=("• " if c == op["category"] else "") + c,
-                             callback_data=f"c:{batch.batch_id}:{idx}:{i}")
-        for i, c in enumerate(cats)
-    ]
+    buttons = [(("• " if c == op["category"] else "") + c, f"c:{batch.batch_id}:{idx}:{i}")
+               for i, c in enumerate(cats)]
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
     other = "🟢 Это доход" if op["type"] == "expense" else "🔻 Это расход"
-    rows.append([
-        InlineKeyboardButton(text=other, callback_data=f"t:{batch.batch_id}:{idx}"),
-        InlineKeyboardButton(text="↩️ Назад", callback_data=f"b:{batch.batch_id}"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    rows.append([(other, f"t:{batch.batch_id}:{idx}"), ("↩️ Назад", f"b:{batch.batch_id}")])
+    return inline(rows)
 
 
 def sheet_row(op: dict) -> dict:
@@ -289,14 +297,22 @@ def sheet_row(op: dict) -> dict:
     }
 
 
-async def record(message: Message, status: Message, *, text: str | None = None,
-                 audio: bytes | None = None, mime_type: str = "audio/ogg") -> None:
+async def record(user: dict, chat: int, status_id: int, **kw) -> None:
+    try:
+        await _record(user, chat, status_id, **kw)
+    except Exception:
+        log.exception("record failed")
+        await app.tg.edit(chat, status_id, "😵 Что-то пошло не так. Попробуй ещё раз через минуту.")
+
+
+async def _record(user: dict, chat: int, status_id: int, *, text: str | None = None,
+                  audio: bytes | None = None, mime_type: str = "audio/ogg") -> None:
     d = today()
     try:
         result = await app.parser.parse(d, text=text, audio=audio, mime_type=mime_type)
     except ParseError as e:
         log.warning("parse failed: %s", e)
-        await status.edit_text("😵 Gemini сейчас не ответил (лимит или сбой). Попробуй через минуту.")
+        await app.tg.edit(chat, status_id, "😵 Gemini сейчас не ответил (лимит или сбой). Попробуй через минуту.")
         return
     transcript = result.transcript or (text or "")
     if not result.operations:
@@ -305,130 +321,106 @@ async def record(message: Message, status: Message, *, text: str | None = None,
             msg += f"\n{escape(result.note)}"
         if transcript:
             msg += f"\n\n🗣 <i>«{escape(transcript[:300])}»</i>"
-        await status.edit_text(msg)
+        await app.tg.edit(chat, status_id, msg)
         return
-    who = app.storage.user_name(message.from_user.id) or message.from_user.first_name or "?"
+    who = app.storage.user_name(user["id"]) or user_name(user)
     ops = [op.to_dict() | {"id": new_row_id(), "who": who, "text": transcript} for op in result.operations]
     try:
         await app.sheet.append([sheet_row(op) for op in ops])
     except SheetError as e:
         log.error("append failed: %s", e)
-        await status.edit_text(f"😵 Разобрал, но не смог записать в таблицу: {escape(str(e))}\nПопробуй ещё раз.")
+        await app.tg.edit(chat, status_id,
+                          f"😵 Разобрал, но не смог записать в таблицу: {escape(str(e))}\nПопробуй ещё раз.")
         return
-    batch_id = app.storage.save_batch(message.from_user.id, ops)
-    text_out = batch_text(ops, transcript, d)
+    batch_id = app.storage.save_batch(user["id"], ops)
+    out = batch_text(ops, transcript, d)
     if result.note:
-        text_out += f"\n⚠️ {escape(result.note)}"
-    await status.edit_text(text_out, reply_markup=batch_kb(batch_id, len(ops)))
+        out += f"\n⚠️ {escape(result.note)}"
+    await app.tg.edit(chat, status_id, out, reply_markup=batch_kb(batch_id, len(ops)))
 
 
-@router.message(F.voice | F.audio | F.video_note)
-async def on_voice(message: Message) -> None:
-    if not await guard(message):
+async def on_voice(msg: dict) -> None:
+    chat = msg["chat"]["id"]
+    media = msg.get("voice") or msg.get("audio") or msg.get("video_note")
+    if (media.get("duration") or 0) > MAX_VOICE_SECONDS:
+        await app.tg.send(chat, "Слишком длинное голосовое — давай до 5 минут.", reply_to=msg["message_id"])
         return
-    media = message.voice or message.audio or message.video_note
-    if media.duration and media.duration > MAX_VOICE_SECONDS:
-        await message.reply("Слишком длинное голосовое — давай до 5 минут.")
-        return
-    if message.voice:
+    if msg.get("voice"):
         mime = "audio/ogg"
-    elif message.video_note:
+    elif msg.get("video_note"):
         mime = "video/mp4"
     else:
-        mime = message.audio.mime_type or "audio/mpeg"
-    status = await message.reply("🎧 Слушаю…")
-    buf = await message.bot.download(media)
-    await record(message, status, audio=buf.getvalue(), mime_type=mime)
-
-
-@router.message(F.text & ~F.text.startswith("/"))
-async def on_text(message: Message) -> None:
-    if not await guard(message):
-        return
-    status = await message.reply("✍️ Разбираю…")
-    await record(message, status, text=message.text)
-
-
-async def undo_batch(batch: Batch) -> int:
-    deleted = await app.sheet.delete([op["id"] for op in batch.ops])
-    app.storage.mark_undone(batch.batch_id)
-    return deleted
-
-
-@router.message(Command("undo"))
-async def cmd_undo(message: Message) -> None:
-    if not await guard(message):
-        return
-    batch = app.storage.last_batch(message.from_user.id)
-    if not batch:
-        await message.answer("Нечего отменять.")
-        return
+        mime = media.get("mime_type") or "audio/mpeg"
+    status = await app.tg.send(chat, "🎧 Слушаю…", reply_to=msg["message_id"])
     try:
-        await undo_batch(batch)
-    except SheetError as e:
-        await message.answer(f"😵 Таблица не ответила: {escape(str(e))}")
+        audio = await app.tg.download(media["file_id"])
+    except (TelegramError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("download: %s", e)
+        await app.tg.edit(chat, status["message_id"], "😵 Не смог скачать голосовое. Пришли ещё раз.")
         return
-    await message.answer(batch_text(batch.ops, "", today(), undone=True))
+    await record(msg["from"], chat, status["message_id"], audio=audio, mime_type=mime)
 
 
-async def load_batch(cq: CallbackQuery, batch_id: str) -> Batch | None:
-    if not app.storage.is_allowed(cq.from_user.id):
-        await cq.answer("Нет доступа", show_alert=True)
-        return None
-    batch = app.storage.get_batch(batch_id)
+# ---------- кнопки ----------
+
+async def on_callback(cq: dict) -> None:
+    data = cq.get("data") or ""
+    user = cq["from"]
+    msg = cq.get("message") or {}
+    chat, mid = (msg.get("chat") or {}).get("id"), msg.get("message_id")
+    if not app.storage.is_allowed(user["id"]):
+        await app.tg.answer(cq["id"], "Нет доступа", alert=True)
+        return
+    kind, _, rest = data.partition(":")
+
+    if kind == "s":
+        try:
+            text = await build_stats(rest)
+        except SheetError as e:
+            await app.tg.answer(cq["id"], f"Таблица не ответила: {e}"[:190], alert=True)
+            return
+        await app.tg.edit(chat, mid, text, reply_markup=stats_kb(rest))
+        await app.tg.answer(cq["id"])
+        return
+
+    parts = rest.split(":")
+    batch = app.storage.get_batch(parts[0])
     if batch is None or batch.undone:
-        await cq.answer("Эта запись уже отменена.", show_alert=True)
-        return None
-    return batch
-
-
-def transcript_of(batch: Batch) -> str:
-    return batch.ops[0].get("text", "") if batch.ops else ""
-
-
-@router.callback_query(F.data.startswith("u:"))
-async def cb_undo(cq: CallbackQuery) -> None:
-    batch = await load_batch(cq, cq.data[2:])
-    if not batch:
+        await app.tg.answer(cq["id"], "Эта запись уже отменена.", alert=True)
         return
-    try:
-        await undo_batch(batch)
-    except SheetError as e:
-        await cq.answer(f"Таблица не ответила: {e}"[:190], show_alert=True)
-        return
-    await cq.message.edit_text(batch_text(batch.ops, transcript_of(batch), today(), undone=True))
-    await cq.answer("Отменено")
+    transcript = batch.ops[0].get("text", "") if batch.ops else ""
+
+    if kind == "u":
+        try:
+            await undo_batch(batch)
+        except SheetError as e:
+            await app.tg.answer(cq["id"], f"Таблица не ответила: {e}"[:190], alert=True)
+            return
+        await app.tg.edit(chat, mid, batch_text(batch.ops, transcript, today(), undone=True))
+        await app.tg.answer(cq["id"], "Отменено")
+    elif kind == "b":
+        await app.tg.edit_markup(chat, mid, batch_kb(batch.batch_id, len(batch.ops)))
+        await app.tg.answer(cq["id"])
+    elif kind == "e":
+        await app.tg.edit_markup(chat, mid, pick_op_kb(batch))
+        await app.tg.answer(cq["id"], "Какую операцию исправить?")
+    elif kind == "p":
+        await app.tg.edit_markup(chat, mid, category_kb(batch, int(parts[1])))
+        await app.tg.answer(cq["id"], "Выбери категорию")
+    elif kind == "c":
+        idx, cat = int(parts[1]), int(parts[2])
+        cats = EXPENSE_CATEGORIES if batch.ops[idx]["type"] == "expense" else INCOME_CATEGORIES
+        await apply_change(cq, chat, mid, batch, idx, {"category": cats[cat]}, back=True)
+    elif kind == "t":
+        idx = int(parts[1])
+        new_type = "income" if batch.ops[idx]["type"] == "expense" else "expense"
+        new_cat = (INCOME_CATEGORIES if new_type == "income" else EXPENSE_CATEGORIES)[-1]
+        await apply_change(cq, chat, mid, batch, idx, {"type": new_type, "category": new_cat}, back=False)
+    else:
+        await app.tg.answer(cq["id"])
 
 
-@router.callback_query(F.data.startswith("b:"))
-async def cb_back(cq: CallbackQuery) -> None:
-    batch = await load_batch(cq, cq.data[2:])
-    if not batch:
-        return
-    await cq.message.edit_reply_markup(reply_markup=batch_kb(batch.batch_id, len(batch.ops)))
-    await cq.answer()
-
-
-@router.callback_query(F.data.startswith("e:"))
-async def cb_edit(cq: CallbackQuery) -> None:
-    batch = await load_batch(cq, cq.data[2:])
-    if not batch:
-        return
-    await cq.message.edit_reply_markup(reply_markup=pick_op_kb(batch))
-    await cq.answer("Какую операцию исправить?")
-
-
-@router.callback_query(F.data.startswith("p:"))
-async def cb_pick(cq: CallbackQuery) -> None:
-    _, batch_id, idx = cq.data.split(":")
-    batch = await load_batch(cq, batch_id)
-    if not batch:
-        return
-    await cq.message.edit_reply_markup(reply_markup=category_kb(batch, int(idx)))
-    await cq.answer("Выбери категорию")
-
-
-async def apply_change(cq: CallbackQuery, batch: Batch, idx: int, changes: dict, back: bool) -> None:
+async def apply_change(cq: dict, chat: int, mid: int, batch: Batch, idx: int, changes: dict, back: bool) -> None:
     op = batch.ops[idx]
     fields = {}
     if "type" in changes:
@@ -438,42 +430,40 @@ async def apply_change(cq: CallbackQuery, batch: Batch, idx: int, changes: dict,
     try:
         await app.sheet.update(op["id"], fields)
     except SheetError as e:
-        await cq.answer(f"Таблица не ответила: {e}"[:190], show_alert=True)
+        await app.tg.answer(cq["id"], f"Таблица не ответила: {e}"[:190], alert=True)
         return
     op.update(changes)
     app.storage.update_batch_ops(batch.batch_id, batch.ops)
     kb = batch_kb(batch.batch_id, len(batch.ops)) if back else category_kb(batch, idx)
-    try:
-        await cq.message.edit_text(batch_text(batch.ops, transcript_of(batch), today()), reply_markup=kb)
-    except TelegramBadRequest:
-        pass
-    await cq.answer("Исправил")
-
-
-@router.callback_query(F.data.startswith("c:"))
-async def cb_category(cq: CallbackQuery) -> None:
-    _, batch_id, idx, cat = cq.data.split(":")
-    batch = await load_batch(cq, batch_id)
-    if not batch:
-        return
-    idx, cat = int(idx), int(cat)
-    cats = EXPENSE_CATEGORIES if batch.ops[idx]["type"] == "expense" else INCOME_CATEGORIES
-    await apply_change(cq, batch, idx, {"category": cats[cat]}, back=True)
-
-
-@router.callback_query(F.data.startswith("t:"))
-async def cb_toggle_type(cq: CallbackQuery) -> None:
-    _, batch_id, idx = cq.data.split(":")
-    batch = await load_batch(cq, batch_id)
-    if not batch:
-        return
-    idx = int(idx)
-    new_type = "income" if batch.ops[idx]["type"] == "expense" else "expense"
-    new_cat = (INCOME_CATEGORIES if new_type == "income" else EXPENSE_CATEGORIES)[-1]
-    await apply_change(cq, batch, idx, {"type": new_type, "category": new_cat}, back=False)
+    await app.tg.edit(chat, mid, batch_text(batch.ops, batch.ops[0].get("text", ""), today()), reply_markup=kb)
+    await app.tg.answer(cq["id"], "Исправил")
 
 
 # ---------- запуск ----------
+
+async def safe_handle(upd: dict) -> None:
+    try:
+        await handle_update(upd)
+    except Exception:  # одна сломанная команда не должна ронять бота
+        log.exception("Ошибка при обработке %s", upd.get("update_id"))
+
+
+async def poll() -> None:
+    offset: int | None = None
+    tasks: set[asyncio.Task] = set()
+    while True:
+        try:
+            updates = await app.tg.get_updates(offset)
+        except (TelegramError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            log.warning("getUpdates: %s", e)
+            await asyncio.sleep(3)
+            continue
+        for upd in updates:
+            offset = upd["update_id"] + 1
+            t = asyncio.create_task(safe_handle(upd))
+            tasks.add(t)
+            t.add_done_callback(tasks.discard)
+
 
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -481,32 +471,25 @@ async def main() -> None:
     app.storage = Storage(app.cfg.db_path)
     app.sheet = Sheet(app.cfg.sheet_url, app.cfg.sheet_secret)
     app.parser = GeminiParser(app.cfg.gemini_api_key, app.cfg.gemini_models, app.cfg.currency)
+    app.tg = Telegram(app.cfg.bot_token)
 
-    bot = Bot(app.cfg.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher()
-    dp.include_router(router)
-
+    me = await app.tg.get_me()
+    app.username = me.get("username", "")
     try:
         info = await app.sheet.info()
         app.storage.set("sheet_url", info.get("url", ""))
         log.info("Таблица на связи: %s", info.get("name"))
     except SheetError as e:
         log.warning("Таблица пока не отвечает: %s", e)
-
-    await bot.set_my_commands([
-        BotCommand(command="stat", description="Расходы и доходы за месяц"),
-        BotCommand(command="table", description="Открыть таблицу"),
-        BotCommand(command="undo", description="Отменить последнюю запись"),
-        BotCommand(command="name", description="Как подписывать меня в таблице"),
-        BotCommand(command="invite", description="Пригласить жену/мужа"),
-        BotCommand(command="help", description="Как пользоваться"),
-    ])
-    log.info("Бот запущен")
+    await app.parser.models()
+    await app.tg.set_commands(COMMANDS)
+    log.info("Бот @%s запущен", app.username)
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await poll()
     finally:
         await app.sheet.close()
-        await bot.session.close()
+        await app.parser.close()
+        await app.tg.close()
 
 
 if __name__ == "__main__":

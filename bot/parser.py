@@ -1,16 +1,15 @@
 """Разбор голосовых и текстовых сообщений через Gemini в список операций."""
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Literal
 
-from google import genai
-from google.genai import errors, types
-from pydantic import BaseModel, Field
+import aiohttp
 
 log = logging.getLogger(__name__)
 
@@ -69,19 +68,40 @@ CATEGORY_HINTS = """\
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 
 
-class _Op(BaseModel):
-    type: Literal["expense", "income"] = Field(description="expense — расход, income — доход")
-    amount: float = Field(description="Сумма, положительное число")
-    currency: str = Field(description="Код валюты ISO 4217, например USD, EUR, THB, RUB")
-    category: str = Field(description="Ровно одна категория из списка")
-    comment: str = Field(description="Коротко: что купили / откуда деньги, где. 1–5 слов")
-    date: str = Field(description="Дата операции в формате YYYY-MM-DD")
+OP_FIELDS = ["type", "amount", "currency", "category", "comment", "date"]
 
+# Схема ответа для Gemini (формат OpenAPI, как в API generateContent).
+RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "transcript": {"type": "STRING", "description": "Дословный текст сообщения (для голосового — расшифровка)"},
+        "operations": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "type": {"type": "STRING", "enum": ["expense", "income"],
+                             "description": "expense — расход, income — доход"},
+                    "amount": {"type": "NUMBER", "description": "Сумма, положительное число"},
+                    "currency": {"type": "STRING", "description": "Код валюты ISO 4217: USD, EUR, THB, RUB…"},
+                    "category": {"type": "STRING", "enum": ALL_CATEGORIES},
+                    "comment": {"type": "STRING", "description": "Коротко: что и где, 1–5 слов"},
+                    "date": {"type": "STRING", "description": "Дата операции YYYY-MM-DD"},
+                },
+                "required": OP_FIELDS,
+                "propertyOrdering": OP_FIELDS,
+            },
+        },
+        "note": {"type": "STRING", "description": "Пусто, если всё понятно; иначе короткое пояснение"},
+    },
+    "required": ["transcript", "operations", "note"],
+    "propertyOrdering": ["transcript", "operations", "note"],
+}
 
-class _Result(BaseModel):
-    transcript: str = Field(description="Дословный текст сообщения (для голосового — расшифровка)")
-    operations: list[_Op]
-    note: str = Field(description="Пусто, если всё понятно. Иначе короткое пояснение по-русски, что не так")
+JSON_FORMAT_HINT = """
+Ответь ТОЛЬКО JSON без пояснений, строго такого вида:
+{"transcript": "...", "operations": [{"type": "expense|income", "amount": 123.45, "currency": "USD",
+"category": "...", "comment": "...", "date": "YYYY-MM-DD"}], "note": ""}"""
 
 
 @dataclass
@@ -138,37 +158,40 @@ def build_system_prompt(today: date, currency: str) -> str:
 """
 
 
-def normalize(raw: _Result, today: date, currency: str) -> ParseResult:
+def _str(v) -> str:
+    return v.strip() if isinstance(v, str) else ""
+
+
+def normalize(raw: dict, today: date, currency: str) -> ParseResult:
+    """Проверяет и чинит ответ модели: чужие категории, будущие даты, странные валюты, мусор."""
+    if not isinstance(raw, dict):
+        raise ValueError("ответ не JSON-объект")
     ops: list[Operation] = []
-    notes = [raw.note.strip()] if raw.note and raw.note.strip() else []
-    for op in raw.operations:
-        amount = round(abs(float(op.amount)), 2)
+    for op in raw.get("operations") or []:
+        if not isinstance(op, dict):
+            continue
+        try:
+            amount = round(abs(float(str(op.get("amount", "")).replace(",", ".").replace(" ", ""))), 2)
+        except ValueError:
+            continue
         if amount <= 0:
             continue
-        cats = EXPENSE_CATEGORIES if op.type == "expense" else INCOME_CATEGORIES
-        category = op.category.strip()
+        kind = "income" if _str(op.get("type")).lower() == "income" else "expense"
+        cats = EXPENSE_CATEGORIES if kind == "expense" else INCOME_CATEGORIES
+        category = _str(op.get("category"))
         if category not in cats:
             category = cats[-1]
-        cur = (op.currency or currency).strip().upper()
-        if len(cur) != 3 or not cur.isalpha():
+        cur = (_str(op.get("currency")) or currency).upper()
+        if len(cur) != 3 or not cur.isalpha() or not cur.isascii():
             cur = currency
         try:
-            d = datetime.strptime(op.date.strip(), "%Y-%m-%d").date()
+            d = datetime.strptime(_str(op.get("date")), "%Y-%m-%d").date()
             if d > today or d < today - timedelta(days=400):
                 d = today
         except ValueError:
             d = today
-        ops.append(
-            Operation(
-                type=op.type,
-                amount=amount,
-                currency=cur,
-                category=category,
-                comment=op.comment.strip()[:200],
-                date=d.isoformat(),
-            )
-        )
-    return ParseResult(transcript=raw.transcript.strip(), operations=ops, note="; ".join(notes))
+        ops.append(Operation(kind, amount, cur, category, _str(op.get("comment"))[:200], d.isoformat()))
+    return ParseResult(transcript=_str(raw.get("transcript")), operations=ops, note=_str(raw.get("note")))
 
 
 def pick_models(preferred: tuple[str, ...], available: list[str], limit: int = 4) -> tuple[str, ...]:
@@ -187,59 +210,124 @@ def pick_models(preferred: tuple[str, ...], available: list[str], limit: int = 4
     return tuple(chosen[:limit]) or preferred
 
 
+class GeminiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"{status}: {message}")
+        self.status = status
+        self.message = message
+
+
+def response_text(data: dict) -> str:
+    """Достаёт текст ответа из generateContent (без «мыслей» модели)."""
+    cands = data.get("candidates") or []
+    if not cands:
+        reason = (data.get("promptFeedback") or {}).get("blockReason", "пустой ответ")
+        raise ValueError(f"Gemini не ответил: {reason}")
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    if not text.strip():
+        raise ValueError(f"пустой ответ, finishReason={cands[0].get('finishReason')}")
+    return text
+
+
+def parse_json(text: str) -> dict:
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    return json.loads(text)
+
+
 class GeminiParser:
-    def __init__(self, api_key: str, models: tuple[str, ...], currency: str):
-        self._client = genai.Client(api_key=api_key)
+    def __init__(self, api_key: str, models: tuple[str, ...], currency: str,
+                 base: str = "https://generativelanguage.googleapis.com/v1beta"):
+        self._key = api_key
+        self._base = base
         self._models = models
         self._currency = currency
         self._resolved: tuple[str, ...] | None = None
+        self._session: aiohttp.ClientSession | None = None
+
+    def _s(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=90), headers={"x-goog-api-key": self._key}
+            )
+        return self._session
+
+    async def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+        async with self._s().request(method, f"{self._base}/{path}", json=body) as resp:
+            data = await resp.json(content_type=None)
+            if resp.status != 200:
+                err = (data or {}).get("error") or {}
+                raise GeminiError(resp.status, err.get("message") or str(data)[:200])
+            return data
 
     async def models(self) -> tuple[str, ...]:
-        """Список моделей, которые реально есть у ключа (Google периодически переименовывает модели)."""
+        """Модели, которые реально есть у ключа (Google периодически переименовывает модели)."""
         if self._resolved is not None:
             return self._resolved
+        names: list[str] = []
+        token = None
         try:
-            names = []
-            async for m in await self._client.aio.models.list(config={"page_size": 200}):
-                if "generateContent" in (m.supported_actions or []):
-                    names.append((m.name or "").removeprefix("models/"))
-        except errors.APIError as e:
+            for _ in range(10):
+                q = "models?pageSize=1000" + (f"&pageToken={token}" if token else "")
+                data = await self._request("GET", q)
+                for m in data.get("models") or []:
+                    if "generateContent" in (m.get("supportedGenerationMethods") or []):
+                        names.append((m.get("name") or "").removeprefix("models/"))
+                token = data.get("nextPageToken")
+                if not token:
+                    break
+        except (GeminiError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
             log.warning("Не получил список моделей Gemini: %s", e)
             return self._models
         self._resolved = pick_models(self._models, names)
         log.info("Модели Gemini по очереди: %s", ", ".join(self._resolved))
         return self._resolved
 
+    def build_body(self, today: date, text: str | None, audio: bytes | None, mime_type: str,
+                   with_schema: bool = True) -> dict:
+        parts: list[dict] = []
+        if audio is not None:
+            parts.append({"inlineData": {"mimeType": mime_type, "data": base64.b64encode(audio).decode()}})
+            parts.append({"text": "Разбери это голосовое сообщение."})
+        if text:
+            parts.append({"text": f"Сообщение: {text}"})
+        prompt = build_system_prompt(today, self._currency)
+        config: dict = {"responseMimeType": "application/json", "temperature": 0.1}
+        if with_schema:
+            config["responseSchema"] = RESPONSE_SCHEMA
+        else:
+            prompt += JSON_FORMAT_HINT
+        return {
+            "systemInstruction": {"parts": [{"text": prompt}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": config,
+        }
+
     async def parse(self, today: date, *, text: str | None = None,
                     audio: bytes | None = None, mime_type: str = "audio/ogg") -> ParseResult:
-        contents: list = []
-        if audio is not None:
-            contents.append(types.Part.from_bytes(data=audio, mime_type=mime_type))
-            contents.append("Разбери это голосовое сообщение.")
-        if text:
-            contents.append(f"Сообщение: {text}")
-        config = types.GenerateContentConfig(
-            system_instruction=build_system_prompt(today, self._currency),
-            response_mime_type="application/json",
-            response_schema=_Result,
-            temperature=0.1,
-        )
         last_error: Exception | None = None
         for model in await self.models():
-            try:
-                resp = await self._client.aio.models.generate_content(
-                    model=model, contents=contents, config=config
-                )
-                raw = resp.parsed if isinstance(resp.parsed, _Result) else _Result.model_validate(
-                    json.loads(resp.text or "")
-                )
-                return normalize(raw, today, self._currency)
-            except errors.APIError as e:
-                log.warning("Gemini %s: %s %s", model, e.code, e)
-                last_error = e
-                if e.code in (400, 401, 403) and "API key" in str(e):
-                    break  # ключ неверный — другие модели не помогут
-            except (ValueError, json.JSONDecodeError) as e:
-                log.warning("Gemini %s вернул непонятный ответ: %s", model, e)
-                last_error = e
+            for with_schema in (True, False):
+                body = self.build_body(today, text, audio, mime_type, with_schema)
+                try:
+                    data = await self._request("POST", f"models/{model}:generateContent", body)
+                    return normalize(parse_json(response_text(data)), today, self._currency)
+                except GeminiError as e:
+                    log.warning("Gemini %s: %s", model, e)
+                    last_error = e
+                    if e.status in (400, 401, 403) and "API key" in e.message:
+                        raise ParseError("ключ Gemini не принят") from e
+                    if e.status == 400 and with_schema:
+                        continue  # модель не приняла схему — пробуем без неё
+                    break  # 404/429/5xx — следующая модель
+                except (ValueError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+                    log.warning("Gemini %s: %s", model, e)
+                    last_error = e
+                    break
         raise ParseError(str(last_error))
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()

@@ -1,6 +1,7 @@
 """Клиент Google-таблицы: общается со скриптом Apps Script, опубликованным как веб-приложение."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -29,8 +30,8 @@ class Sheet:
                 text = await resp.text()
                 if resp.status != 200:
                     raise SheetError(f"HTTP {resp.status}: {text[:200]}")
-        except aiohttp.ClientError as e:
-            raise SheetError(f"сеть: {e}") from e
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise SheetError(f"сеть: {e or type(e).__name__}") from e
         try:
             data = json.loads(text)
         except ValueError as e:
